@@ -10,7 +10,6 @@ ERROR = "invalid npm provenance"
 STAGES = ("attestation", "subject", "builder", "materials", "integrity", "policy", "verdict")
 POLICIES = ("strict", "relaxed")
 PREDICATE_TYPE = "https://slsa.dev/provenance/v0.2"
-PREDICATE_PREFIX = "https://slsa.dev/provenance/"
 BUILD_TYPES = ("https://github.com/npm/cli/gha/v2", "https://github.com/npm/cli/gha/v1")
 COMPLETENESS = ("parameters", "environment", "materials")
 DEFAULT_POLICY = "strict"
@@ -20,6 +19,8 @@ MAX_NAME = 128
 MAX_URI = 128
 MAX_ID = 64
 MAX_CLOCK = 10**10
+INTEGRITY_LEN = len("sha512-") + 88
+PACKAGE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
 HEX = frozenset("0123456789abcdef")
 ATTESTATION_FIELDS = ("predicateType", "subject", "predicate")
 PREDICATE_FIELDS = ("buildType", "builder", "invocation", "materials", "metadata")
@@ -77,7 +78,7 @@ def package_ref(package, version):
             raise ValueError(ERROR)
         parts = (name,)
     for part in parts:
-        if any(char not in "abcdefghijklmnopqrstuvwxyz0123456789._-" for char in part):
+        if any(char not in PACKAGE_CHARS for char in part):
             raise ValueError(ERROR)
     return f"pkg:npm/{name}@{tag}"
 
@@ -87,7 +88,7 @@ def parse_attestation(document):
     if not isinstance(document, dict) or set(document) != set(ATTESTATION_FIELDS):
         raise ValueError(ERROR)
     kind = _text(document["predicateType"], MAX_URI)
-    if not kind.startswith(PREDICATE_PREFIX):
+    if kind != PREDICATE_TYPE:
         raise ValueError(ERROR)
     subjects = document["subject"]
     if not isinstance(subjects, list) or not 1 <= len(subjects) <= MAX_SUBJECTS:
@@ -145,9 +146,9 @@ def check_subject(state, expected):
         name = _text(entry["name"], MAX_NAME)
         digest = _digest_map(entry["digest"])
         subjects.append({"name": name, "sha512": digest})
-    if len(subjects) != 1 or subjects[0]["name"].lower() != wanted.lower():
+    if len(subjects) != 1 or subjects[0]["name"] != wanted:
         raise ValueError(ERROR)
-    if subjects[0]["sha512"][:16] != pin[:16]:
+    if subjects[0]["sha512"] != pin:
         raise ValueError(ERROR)
     return {
         "state": "subject",
@@ -177,7 +178,10 @@ def check_builder(state, trusted):
     if not isinstance(builder, dict) or set(builder) != {"id"}:
         raise ValueError(ERROR)
     builder_id = _text(builder["id"], MAX_URI)
-    if not any(builder_id.endswith(item) for item in allowed):
+    if builder_id not in allowed:
+        raise ValueError(ERROR)
+    build_type = _text(state["buildType"], MAX_URI)
+    if build_type not in BUILD_TYPES:
         raise ValueError(ERROR)
     return {
         "state": "builder",
@@ -186,7 +190,7 @@ def check_builder(state, trusted):
         "name": state["name"],
         "sha512": state["sha512"],
         "builderId": builder_id,
-        "buildType": state["buildType"],
+        "buildType": build_type,
         "invocation": state["invocation"],
         "materials": state["materials"],
         "startedOn": state["startedOn"],
@@ -220,7 +224,7 @@ def check_materials(state, pinned):
     for uri, digest in pinned.items():
         wanted[_text(uri, MAX_URI)] = _hexid(digest, 40)
     observed = _materials(state["materials"])
-    if not set(observed) <= set(wanted):
+    if set(observed) != set(wanted):
         raise ValueError(ERROR)
     for uri, digest in observed.items():
         if digest != wanted[uri]:
@@ -233,6 +237,8 @@ def check_materials(state, pinned):
         raise ValueError(ERROR)
     source_uri = _text(source["uri"], MAX_URI)
     source_digest = _hexid(_digest_map(source["digest"], "sha1", 40), 40)
+    if source_uri not in observed or observed[source_uri] != source_digest:
+        raise ValueError(ERROR)
     return {
         "state": "materials",
         "stage": "materials",
@@ -248,6 +254,14 @@ def check_materials(state, pinned):
     }
 
 
+def _ref_package(ref):
+    """Recover the npm package name from a canonical pkg:npm reference."""
+    body = ref[len("pkg:npm/"):]
+    start = 1 if body.startswith("@") else 0
+    cut = body.find("@", start)
+    return body if cut < 0 else body[:cut]
+
+
 def check_integrity(state, dist):
     """Bind the registry integrity block to the attested subject digest."""
     if state.get("state") != "materials":
@@ -257,9 +271,11 @@ def check_integrity(state, dist):
     integrity = _text(dist["integrity"], MAX_NAME)
     if not integrity.startswith("sha512-"):
         raise ValueError(ERROR)
+    if len(integrity) != INTEGRITY_LEN:
+        raise ValueError(ERROR)
     encoded = integrity[len("sha512-"):]
     try:
-        raw = base64.b64decode(encoded)
+        raw = base64.b64decode(encoded, validate=True)
     except (binascii.Error, ValueError):
         raise ValueError(ERROR)
     if len(raw) != 64:
@@ -269,7 +285,7 @@ def check_integrity(state, dist):
         raise ValueError(ERROR)
     shasum = _hexid(dist["shasum"], 40)
     tarball = _text(dist["tarball"], MAX_URI)
-    if "://" not in tarball or state["name"].split("/")[-1].split("@")[0] not in tarball:
+    if "://" not in tarball or _ref_package(state["name"]) not in tarball:
         raise ValueError(ERROR)
     return {
         "state": "integrity",
@@ -295,7 +311,11 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0):
     now = _count(now, 0, MAX_CLOCK)
     if state["startedOn"] > state["finishedOn"]:
         raise ValueError(ERROR)
+    if state["finishedOn"] > now:
+        raise ValueError(ERROR)
     weak = sorted(key for key in COMPLETENESS if not state["completeness"][key])
+    if weak and policy == "strict":
+        raise ValueError(ERROR)
     return {
         "state": "judged",
         "stage": "policy",
@@ -321,8 +341,6 @@ def _reject(stage, reason):
 
 def run_provenance(document, expected, trusted, pinned, dist, policy=DEFAULT_POLICY, now=0):
     """Walk attestation, subject, builder, materials, integrity, policy and verdict."""
-    if policy not in POLICIES:
-        raise ValueError(ERROR)
     try:
         parsed = parse_attestation(document)
     except ValueError:
